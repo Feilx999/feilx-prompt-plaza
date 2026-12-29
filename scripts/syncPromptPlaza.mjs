@@ -16,6 +16,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const PAGE_SIZE = 100;
 const FETCH_TIMEOUT_MS = 25_000;
@@ -310,20 +311,22 @@ async function fetchWithTimeout(url, headers = {}) {
   }
 }
 
-function githubHeaders() {
-  const headers = {
-    'User-Agent': 'feilx-paint-studio-plaza-sync/1.0',
-    Accept: 'application/vnd.github+json',
-  };
-  if (process.env.GITHUB_TOKEN) {
-    headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
-  }
+export function sourceHeaders(url, token = process.env.GITHUB_TOKEN) {
+  const headers = { 'User-Agent': 'balana-plaza-sync/1.0' };
+  const { origin } = new URL(url);
+  if (origin !== 'https://api.github.com' && origin !== 'https://raw.githubusercontent.com') return headers;
+  headers.Accept = 'application/vnd.github+json';
+  if (token) headers.Authorization = `Bearer ${token}`;
   return headers;
+}
+
+function fetchSource(url) {
+  return fetchWithTimeout(url, sourceHeaders(url));
 }
 
 async function resolveDefaultBranch(repo) {
   try {
-    const res = await fetchWithTimeout(`https://api.github.com/repos/${repo}`, githubHeaders());
+    const res = await fetchSource(`https://api.github.com/repos/${repo}`);
     if (res.ok) {
       const data = await res.json();
       if (data?.default_branch) return String(data.default_branch);
@@ -337,7 +340,7 @@ async function resolveDefaultBranch(repo) {
 async function fetchSourceItems(sourceMeta, maxItems) {
   if (sourceMeta.directUrl) {
     try {
-      const res = await fetchWithTimeout(sourceMeta.directUrl, githubHeaders());
+      const res = await fetchSource(sourceMeta.directUrl);
       if (res.ok) {
         const text = await res.text();
         const items = sourceMeta.directUrl.endsWith('.json')
@@ -357,7 +360,7 @@ async function fetchSourceItems(sourceMeta, maxItems) {
     for (const fileSpec of sourceMeta.multiFiles) {
       const rawUrl = `https://raw.githubusercontent.com/${sourceMeta.repo}/${branch}/${fileSpec.path}`;
       try {
-        const res = await fetchWithTimeout(rawUrl, githubHeaders());
+        const res = await fetchSource(rawUrl);
         if (!res.ok) continue;
         const text = await res.text();
         const parsed = extractItemsFromMarkdown(text, sourceMeta, branch, fileSpec.category);
@@ -392,7 +395,7 @@ async function fetchSourceItems(sourceMeta, maxItems) {
   for (const candidatePath of sourceMeta.candidatePaths) {
     const rawUrl = `https://raw.githubusercontent.com/${sourceMeta.repo}/${branch}/${candidatePath}`;
     try {
-      const res = await fetchWithTimeout(rawUrl, githubHeaders());
+      const res = await fetchSource(rawUrl);
       if (!res.ok) continue;
       const text = await res.text();
       const items = candidatePath.endsWith('.json')
@@ -442,7 +445,7 @@ async function processThumbnails(items, thumbsDir, skipThumbs) {
         if (!item.previewUrl || !/^https?:\/\//i.test(item.previewUrl)) return;
         try {
           const res = await fetchWithTimeout(item.previewUrl, {
-            'User-Agent': 'feilx-paint-studio-plaza-sync/1.0',
+            'User-Agent': 'balana-plaza-sync/1.0',
           });
           if (!res.ok) return;
           const arrayBuffer = await res.arrayBuffer();
@@ -483,7 +486,7 @@ function renderStatusHtml(manifest, sourceCounts) {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>feilx的生图工作台 · 提示词广场数据站</title>
+  <title>balana · 提示词广场数据站</title>
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; max-width: 720px; margin: 40px auto; padding: 0 20px; line-height: 1.6; color: #1f2937; }
     code { background: #f3f4f6; padding: 2px 6px; border-radius: 4px; }
@@ -491,8 +494,8 @@ function renderStatusHtml(manifest, sourceCounts) {
   </style>
 </head>
 <body>
-  <h1>feilx的生图工作台 · 提示词广场静态数据站</h1>
-  <p>在 App 的 <strong>更多 → 提示词广场接口</strong> 中填入本站根地址即可自动同步。</p>
+  <h1>balana · 提示词广场静态数据站</h1>
+  <p>在 App 的 <strong>更多 → 提示词广场接口</strong> 中填入本站根地址，保存后点「立即同步」。</p>
   <div class="card">
     <p><strong>数据版本：</strong><code>${manifest.dataVersion}</code></p>
     <p><strong>词条总数：</strong>${manifest.totalCount} 条（共 ${manifest.totalPages} 页）</p>
@@ -502,6 +505,22 @@ function renderStatusHtml(manifest, sourceCounts) {
 </body>
 </html>
 `;
+}
+
+// Source fallback timestamps are generated on each run. They do not indicate a content change.
+export function computeDataVersion(items, skipThumbs = false) {
+  if (items.length === 0) throw new Error('No usable prompts. Keeping the previously published dataset.');
+  if (new Set(items.map((item) => item.id)).size !== items.length) throw new Error('Duplicate prompt IDs. Check the upstream sources.');
+  const content = JSON.stringify([PAGE_SIZE, CATEGORIES, skipThumbs, items], (key, value) => key === 'updatedAt' ? undefined : value);
+  return createHash('sha256').update(content).digest('hex');
+}
+
+export async function prepareForPublication(items, thumbsDir, skipThumbs, convert = processThumbnails) {
+  // Validate before writing thumbnails and retain changes to upstream URLs even for stable WebP paths.
+  const sourceVersion = computeDataVersion(items, skipThumbs);
+  await convert(items, thumbsDir, skipThumbs);
+  const previews = items.map(({ previewUrl, aspectRatio }) => [previewUrl, aspectRatio]);
+  return createHash('sha256').update(JSON.stringify([sourceVersion, previews])).digest('hex');
 }
 
 async function main() {
@@ -554,11 +573,10 @@ async function main() {
   const outDir = path.resolve(opts.outDir);
   const pagesDir = path.join(outDir, 'pages');
   const thumbsDir = path.join(outDir, 'thumbs');
+  const dataVersion = await prepareForPublication(finalItems, thumbsDir, opts.skipThumbs || opts.dryRun);
 
-  await fs.rm(outDir, { recursive: true, force: true });
+  // Pages builds run in a clean checkout. Never erase arbitrary files in a supplied --out path.
   await fs.mkdir(pagesDir, { recursive: true });
-
-  await processThumbnails(finalItems, thumbsDir, opts.skipThumbs || opts.dryRun);
 
   const pageFiles = [];
   for (let i = 0; i < finalItems.length; i += PAGE_SIZE) {
@@ -574,7 +592,6 @@ async function main() {
     sourceCounts[item.source] = (sourceCounts[item.source] ?? 0) + 1;
   }
 
-  const dataVersion = new Date().toISOString();
   const manifest = {
     schemaVersion: 1,
     dataVersion,
@@ -603,7 +620,7 @@ async function main() {
 const isEntrypoint =
   process.argv[1] &&
   path.resolve(process.argv[1]) ===
-    path.resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+    fileURLToPath(import.meta.url);
 
 if (isEntrypoint) {
   main().catch((error) => {

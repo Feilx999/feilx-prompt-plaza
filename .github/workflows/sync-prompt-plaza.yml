@@ -41,6 +41,9 @@ jobs:
         with:
           node-version: '24'
 
+      - name: Test dataset version and publication guards
+        run: node --test scripts/syncPromptPlaza.test.mjs
+
       - name: Install sharp for WebP thumbnail generation
         if: ${{ inputs.skip_thumbs != true }}
         run: |
